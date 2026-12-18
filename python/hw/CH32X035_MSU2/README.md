@@ -9,6 +9,24 @@
 | 串口帧 | **8 数据位 / 无校验 / 1 停止位（8N1）**，19200 bps | `serial.Serial(port, 19200)` 使用 pyserial 默认的 8N1 |
 | 显色位深 | **16 bit，RGB565** | 脚本里的 `0xF800 / 0x07E0 / 0x001F` 就是它 |
 
+# taskschd.msc
+
+```bat
+install-autostart.bat # need uv
+schtasks /delete /tn "MSU2PCState" /f  # undo
+```
+
+1. Resolves `noGUI_PCState.py` next to the script and `uv` from `PATH` (full path baked into the task — Task Scheduler `PATH` is minimal).
+2. Warms the uv cache (Python + `psutil` / `pyserial`) and checks `--offline` works — S4U tasks have no network, so the logon run must not download packages.
+3. Stops any running `noGUI_PCState` instance so the COM port is free.
+4. Registers task `MSU2PCState`:
+   - Trigger: at logon
+   - Action: `uv run --offline <script>`
+   - **S4U + Hidden** — matches the note in `noGUI_PCState.py` (“Run whether user is logged on or not” + “Do not store password”), no console, no stored password, no UAC
+   - Restart 5× on failure (covers `SystemExit(3)` on a stuck COM handle)
+   - Unlimited runtime, allowed on battery
+5. Starts the task immediately and checks the process is up.
+
 # bug fix log
 ## could not open port 'COM3': PermissionError
 **结论：不是系统问题，也不是硬件问题，是你的脚本自己把 COM3 句柄漏在手里，然后自己把自己锁死了。**
