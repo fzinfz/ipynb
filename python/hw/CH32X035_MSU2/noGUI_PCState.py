@@ -46,37 +46,87 @@ YELLOW = 0xFFE0
 ser = None
 Device_State = 0      # 0=未连接, 1=已连接
 
+# 连续"打不开串口"的次数上限：超过就认为句柄已卡死在自己进程里，退出等重启
+MAX_OPEN_FAIL = 8
+_open_fail_count = 0
+
 # ═══════════════════════════════════════════════════════════════
 # 串口读写
 # ═══════════════════════════════════════════════════════════════
 
+def close_serial() -> None:
+    """
+    可靠关闭串口，杜绝"自己锁死 COM 口"。
+
+    背景：设备突然掉线（USB 重枚举 / 供电抖动 / 板子复位）时，pyserial 的
+    Serial.close() 内部第一步就是 SetCommTimeouts()，设备已不在时这一步会抛异常，
+    于是后面的 CloseHandle() 根本执行不到 —— 句柄泄漏，is_open 还是 True。
+    此后本进程再打开同一个 COM 口就是 PermissionError(13, '拒绝访问。')，
+    只有拔插 USB 或结束进程才能恢复。
+
+    所以这里不走 close() 单条路：先取消挂起的重叠 IO，再 close()，最后直接
+    用 Win32 CloseHandle() 兜底释放 _port_handle。
+    """
+    global ser
+    s, ser = ser, None
+    if s is None:
+        return
+
+    for fn in ("cancel_read", "cancel_write"):
+        try:
+            getattr(s, fn)()
+        except Exception:
+            pass
+
+    try:
+        s.close()
+    except Exception as e:
+        print(f"[串口关闭异常] {e}")
+
+    # 兜底：close() 中途失败时 _port_handle 仍然有效，直接关掉
+    h = getattr(s, "_port_handle", None)
+    if h:
+        try:
+            from serial import win32
+            win32.CloseHandle(h)
+        except Exception:
+            pass
+        try:
+            s._port_handle = None
+        except Exception:
+            pass
+
+    try:
+        s.is_open = False
+    except Exception:
+        pass
+
+
 def SER_Write(data: bytes | bytearray) -> None:
     global Device_State
+    s = ser
+    if s is None or not s.is_open:
+        Device_State = 0
+        return
     try:
-        if not ser.is_open:
-            Device_State = 0
-            return
-        ser.write(data)
+        s.write(data)
     except Exception as e:
         print(f"[串口写入异常] {e}")
         Device_State = 0
-        try:
-            ser.close()
-        except Exception:
-            pass
+        close_serial()
 
 
 def SER_Read() -> bytes:
     global Device_State
+    s = ser
+    if s is None or not s.is_open:
+        return b""
     try:
-        return ser.read(ser.in_waiting)
+        return s.read(s.in_waiting)
     except Exception as e:
         print(f"[串口读取异常] {e}")
         Device_State = 0
-        try:
-            ser.close()
-        except Exception:
-            pass
+        close_serial()
         return b""
 
 
@@ -354,7 +404,9 @@ class MSN_Device:
 
 def connect_device() -> bool:
     """扫描串口并尝试连接 MSN 设备，成功返回 True。"""
-    global ser, Device_State
+    global ser, Device_State, _open_fail_count
+
+    close_serial()          # 先清掉上一轮可能残留的句柄，别自己锁自己
 
     port_list = list(serial.tools.list_ports.comports())
     if not port_list:
@@ -364,20 +416,37 @@ def connect_device() -> bool:
     for port_info in port_list:
         try:
             ser = serial.Serial(port_info.name, 19200, timeout=2)
+        except PermissionError as e:
+            _open_fail_count += 1
+            print(f"{port_info.name} 无法打开（被占用）: {e}  [{_open_fail_count}/{MAX_OPEN_FAIL}]")
+            if _open_fail_count >= MAX_OPEN_FAIL:
+                print("串口连续多次打不开，本进程大概率已把句柄卡死在自己的句柄表里；"
+                      "退出让计划任务重启进程（拔插 USB 也能立刻解开）")
+                raise SystemExit(3)
+            continue
         except Exception as e:
             print(f"{port_info.name} 无法打开: {e}")
             continue
 
-        time.sleep(0.25)
-        recv = SER_Read()
+        # 设备可能刚上电/刚被重枚举，给它 2 秒把 "\\0MSNxx" 握手串吐出来再判断，
+        # 只等 250ms 容易误判成"不是目标设备"而反复开关串口（还会不断翻转 DTR）。
+        recv = b""
+        deadline = time.time() + 2.0
+        while time.time() < deadline and len(recv) < 6:
+            chunk = SER_Read()
+            if chunk:
+                recv += chunk
+            else:
+                time.sleep(0.05)
+
         if not recv:
-            ser.close()
+            close_serial()
             continue
 
         try:
-            text = recv.decode("gbk")
+            text = recv.decode("gbk", errors="ignore")
         except Exception:
-            ser.close()
+            close_serial()
             continue
 
         # 在接收到的数据中查找 MSN 设备标识
@@ -392,18 +461,19 @@ def connect_device() -> bool:
                 time.sleep(0.25)
                 resp = SER_Read()
                 try:
-                    resp_str = resp.decode("gbk")
+                    resp_str = resp.decode("gbk", errors="ignore")
                     if (ord(resp_str[0]) == 0 and
                             resp_str[1:6] == "MSNCN"):
                         print(f"MSN 设备连接成功: {port_info.name}")
                         Device_State = 1
+                        _open_fail_count = 0
                         return True
                 except Exception:
                     pass
                 print(f"{port_info.name}: 握手失败")
                 break
 
-        ser.close()
+        close_serial()
 
     print("未找到可用的 MSN 设备")
     return False
@@ -441,11 +511,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n用户中断，退出。")
     finally:
-        try:
-            if ser and ser.is_open:
-                ser.close()
-        except Exception:
-            pass
+        close_serial()
 
 
 if __name__ == "__main__":
